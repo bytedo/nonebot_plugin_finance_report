@@ -1,92 +1,50 @@
-<div align="center">
-  <a href="https://v2.nonebot.dev/store"><img src="https://github.com/A-kirami/nonebot-plugin-template/blob/resources/nbp_logo.png" width="180" height="180" alt="NoneBotPluginLogo"></a>
-  <br>
-  <p><img src="https://github.com/A-kirami/nonebot-plugin-template/blob/resources/NoneBotPlugin.svg" width="240" alt="NoneBotPluginText"></p>
-</div>
+# NoneBot 财经日报插件
 
-<div align="center">
+生成全球主要指数、上金所 Au99.99 和比特币行情简报，支持即时查询和按会话定时推送。
 
-# nonebot-plugin-finance-report
+## 命令
 
-_✨ 每日定时推送全球财经简报（A股/美股/黄金/BTC） ✨_
+群聊和私聊均可使用，配置只作用于执行命令的当前会话：
 
-<a href="./LICENSE">
-    <img src="https://img.shields.io/github/license/你的用户名/nonebot-plugin-finance-report.svg" alt="license">
-</a>
-<a href="https://pypi.python.org/pypi/nonebot-plugin-finance-report">
-    <img src="https://img.shields.io/pypi/v/nonebot-plugin-finance-report.svg" alt="pypi">
-</a>
-<img src="https://img.shields.io/badge/python-3.8+-blue.svg" alt="python">
-
-</div>
-
-## 📖 介绍
-
-一款基于 NoneBot2 的每日财经日报插件。
-采用 **混合数据源 (Hybrid Source)** 方案：
-
-* **A股 (上证/深证/创业板)**：使用新浪财经接口，秒级响应，数据稳定。
-* **国际 (美股/黄金/Crypto)**：使用 Yahoo Finance，覆盖全面。
-
-解决了单一数据源（如 Yahoo）抓取 A 股数据经常缺失的问题。
-
-## 💿 安装
-
-<details>
-<summary>使用 nb-cli 安装</summary>
-<pre><code>nb plugin install nonebot-plugin-finance-report</code></pre>
-</details>
-
-<details>
-<summary>使用 pip 安装</summary>
-<pre><code>pip install nonebot-plugin-finance-report</code></pre>
-</details>
-
-## ⚙️ 配置
-
-在 `.env` 文件中添加以下配置：
-
-```properties
-# 每日发送时间 (格式 HH:MM)
-FINANCE_REPORT_TIME="08:00"
-
-# 接收日报的群号列表
-FINANCE_REPORT_GROUPS=["123456789", "987654321"]
-
-# 接收日报的用户QQ列表 (必须是Bot好友)
-FINANCE_REPORT_USERS=["1145141919"]
+```text
+财经日报
+开启财经日报 8:00
+财经日报状态
+取消财经日报
 ```
 
+- `财经日报`：立即生成一次日报，不改变定时设置。
+- `开启财经日报 8:00`：为当前群聊或私聊开启每日推送；支持 `8:00` 或 `08:00`。
+- `财经日报状态`：查看当前会话是否开启及推送时间。
+- `取消财经日报`：取消当前会话的推送，不需要填写时间。
 
-## 🎉 使用
+每个群聊或私聊只能保存一个推送时间。再次执行开启命令会替换该会话原有时间，不会增加第二个任务。
+私聊用户可管理自己的订阅；群聊中只有群主、管理员或 Bot 超级用户可以开启、修改和取消推送。
 
-### 1. 手动触发
+## 持久化
 
-发送指令：`财经日报`
+订阅配置不再写入 `.env`，而是保存到：
 
-> Bot 将立即抓取最新数据并回复。
-
-### 2. 定时推送
-
-每天到达配置的 `FINANCE_REPORT_TIME` 时，Bot 会自动向指定群和用户发送日报。
-
-## 📸 效果图
-
-```
-📅 今天是: 2026年01月27日
-📊 今年过去了: 7.12%
-📈 上证指数: 4132.60 📉-0.08%
- 　  深证成指: 14316.64 📉-0.85%
- 　  创业板指: 3319.15 📉-0.92%
- 　  日经指数: 52885.25 0%
- 　  标普500: 6950.23 📈+0.49%
- 　  纳斯达克: 23601.36 📈+0.43%
- 　  道琼斯: 49412.40 📈+0.64%
-💰 黄金价格: ¥1144.45 📈+3.10%
-🪙 比特币价格: $88307.94 📈+2.03%
+```text
+data/nonebot_plugin_financial_daily/subscriptions.json
 ```
 
-```
+本次部署会把服务器上已有的旧订阅迁移到该数据文件，并删除 `.env` 中的
+`FINANCE_REPORT_GROUPS`、`FINANCE_REPORT_USERS` 和 `FINANCE_REPORT_TIME`。
+之后所有变更都由聊天指令管理。
 
----
-```
+## 调度行为
+
+- 调度器使用服务器本地时区。
+- 同一分钟到期的多个会话共用一次行情抓取，避免重复请求数据源。
+- 每个会话每天最多自动发送一次；重新开启会替换时间并允许新时间正常发送。
+- Bot 在到点时离线或行情生成失败会记录日志，不会影响其他插件。
+
+## 数据与依赖
+
+- A 股数据来自新浪财经公开行情接口。
+- 国内金价采用上海黄金交易所 Au99.99（人民币/克）：新浪实时行情为主，上金所官方日线为回退。
+- 这是交易所投资金基准价，不是银行积存金报价、金店零售价或黄金饰品价。
+- 国际指数和比特币数据由 `yfinance` 获取；不再使用 COMEX 黄金期货和美元汇率折算国内金价。
+- 定时任务依赖 `nonebot_plugin_apscheduler`。
+- 手动和定时抓取在线程中执行，避免阻塞 NoneBot 事件循环。

@@ -1,29 +1,57 @@
-import datetime
 import asyncio
+import datetime
+from pathlib import Path
+
 import requests
 import yfinance as yf
-from nonebot import require, logger, get_bot, on_command, get_plugin_config
+from nonebot import get_bots, get_driver, logger, on_command, require
 from nonebot.plugin import PluginMetadata
+from nonebot.params import CommandArg
 from nonebot.utils import run_sync
-from nonebot.adapters.onebot.v11 import Bot
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageEvent, PrivateMessageEvent
 from nonebot.exception import FinishedException
-from .config import Config
+from .gold import get_domestic_gold_data
+from .store import SubscriptionStore, normalize_time
 
 # --- 插件元数据 ---
 __plugin_meta__ = PluginMetadata(
     name="每日财经日报",
-    description="每日定时推送全球主要指数（A股/美股/黄金/比特币）的涨跌幅简报，支持混合数据源。",
-    usage="指令：财经日报",
+    description="每日定时推送全球主要指数、上金所 Au99.99 和比特币的涨跌幅简报。",
+    usage="指令：财经日报 / 开启财经日报 8:00 / 财经日报状态 / 取消财经日报",
     type="application",
-    homepage="https://github.com/bytedo/nonebot-plugin-finance-report",
-    config=Config,
+    homepage="https://github.com/bytedo/nonebot_plugin_financial_daily",
     supported_adapters={"~onebot.v11"},
+    extra={"author": "bytedo"},
 )
 
 require("nonebot_plugin_apscheduler")
 from nonebot_plugin_apscheduler import scheduler
 
-plugin_config = get_plugin_config(Config)
+data_path = (Path.cwd() / "data" / "nonebot_plugin_financial_daily" / "subscriptions.json").resolve()
+subscription_store = SubscriptionStore(data_path)
+
+
+def _session_for_event(event: MessageEvent) -> tuple[str, str] | None:
+    if isinstance(event, GroupMessageEvent):
+        return ("group", str(event.group_id))
+    if isinstance(event, PrivateMessageEvent):
+        return ("private", str(event.user_id))
+    return None
+
+
+def _session_label(session: tuple[str, str]) -> str:
+    kind, target_id = session
+    return f"群 {target_id}" if kind == "group" else f"私聊 {target_id}"
+
+
+def _can_manage_subscription(event: MessageEvent) -> bool:
+    if isinstance(event, PrivateMessageEvent):
+        return True
+    if not isinstance(event, GroupMessageEvent):
+        return False
+    if event.sender.role in {"owner", "admin"}:
+        return True
+    return str(event.user_id) in get_driver().config.superusers
 
 def get_sina_data(code_list):
     """从新浪获取A股数据"""
@@ -77,6 +105,12 @@ def fetch_market_data_sync():
     now = datetime.datetime.now()
     start = datetime.datetime(now.year, 1, 1)
     end = datetime.datetime(now.year + 1, 1, 1)
+    
+    # 准确的“今天是今年的第几天” (1-365/366)
+    days_passed = now.timetuple().tm_yday 
+    # 今年的总天数 (平年365，闰年366)
+    total_days = (end - start).days
+    # 计算精确到秒的百分比
     year_percent = ((now - start).total_seconds() / (end - start).total_seconds()) * 100
 
     # B. 映射
@@ -85,12 +119,13 @@ def fetch_market_data_sync():
     }
     yahoo_map = {
         "nk": "^N225", "sp": "^GSPC", "ns": "^IXIC", "dj": "^DJI",
-        "gold": "GC=F", "btc": "BTC-USD", "cny": "CNY=X"
+        "btc": "BTC-USD"
     }
 
     # C. 获取数据
     sina_data = get_sina_data(list(sina_map.values()))
     yahoo_df = get_yahoo_data(list(yahoo_map.values()))
+    domestic_gold = get_domestic_gold_data()
 
     # D. 格式化工具
     def get_fmt_str(name, val, pct, is_first_line=False):
@@ -112,7 +147,8 @@ def fetch_market_data_sync():
     # E. 逐行拼接
     lines = []
     lines.append(f"📅 今天是: {now.strftime('%Y年%m月%d日')}")
-    lines.append(f"📊 今年过去了: {year_percent:.2f}%")
+    # 这里应用了天数修改，显示格式如：(100/365)
+    lines.append(f"📊 今年过去了: {year_percent:.2f}% ({days_passed}/{total_days})")
 
     # 1. 股票指数板块
     # 上证
@@ -148,18 +184,16 @@ def fetch_market_data_sync():
         else:
             lines.append(f" \u3000  {name}: ⚠️")
 
-    # 2. 黄金 & 比特币
-    # 黄金
-    g_data = get_y_val("gold")
-    c_data = get_y_val("cny")
-    
-    if g_data and c_data:
-        gold_cny = (g_data[0] * c_data[0]) / 31.1035
-        g_pct = g_data[1]
-        g_icon = "📈" if g_pct >= 0 else "📉"
-        lines.append(f"💰 黄金价格: ¥{gold_cny:.2f} {g_icon}{g_pct:+.2f}%")
+    # 2. 国内黄金 & 比特币
+    if domestic_gold:
+        g_pct = domestic_gold.change_percent
+        g_icon = "📈" if g_pct > 0 else "📉" if g_pct < 0 else ""
+        g_pct_text = f"{g_icon}{g_pct:+.2f}%" if g_pct else "0%"
+        lines.append(
+            f"💰 国内金价(Au99.99): ¥{domestic_gold.price:.2f} {g_pct_text}"
+        )
     else:
-        lines.append(f"💰 黄金价格: ⚠️获取失败")
+        lines.append("💰 国内金价(Au99.99): ⚠️获取失败")
 
     # 比特币
     b_data = get_y_val("btc")
@@ -187,46 +221,135 @@ async def _(bot: Bot, event):
         logger.error(f"财经日报生成失败: {e}")
         await manual_cmd.finish(f"❌ 生成失败: {e}")
 
-async def send_daily_report():
+def _command_time(args: Message) -> str | None:
+    values = args.extract_plain_text().strip().split()
+    if len(values) != 1:
+        return None
+    return normalize_time(values[0])
+
+
+enable_cmd = on_command("开启财经日报", priority=4, block=True)
+
+
+@enable_cmd.handle()
+async def _(event: MessageEvent, args: Message = CommandArg()):
+    session = _session_for_event(event)
+    schedule_time = _command_time(args)
+    if session is None:
+        await enable_cmd.finish("该指令只能在私聊或群聊中使用。")
+    if not _can_manage_subscription(event):
+        await enable_cmd.finish("只有群主、管理员或 Bot 超级用户可以修改本群的财经日报设置。")
+    if schedule_time is None:
+        await enable_cmd.finish("用法：开启财经日报 8:00（每个会话只能设置一个时间）")
+
     try:
-        bot: Bot = get_bot()
-    except Exception:
-        logger.warning("定时任务触发时未检测到Bot连接，跳过本次发送。")
+        subscription_store.set(*session, schedule_time)
+    except OSError as error:
+        logger.error("财经日报订阅保存失败: {}", error)
+        await enable_cmd.finish("财经日报设置保存失败，请稍后再试。")
+    await enable_cmd.finish(f"已开启财经日报，{_session_label(session)}每天 {schedule_time} 推送。")
+
+
+cancel_cmd = on_command("取消财经日报", priority=4, block=True)
+
+
+@cancel_cmd.handle()
+async def _(event: MessageEvent):
+    session = _session_for_event(event)
+    if session is None:
+        await cancel_cmd.finish("该指令只能在私聊或群聊中使用。")
+    if not _can_manage_subscription(event):
+        await cancel_cmd.finish("只有群主、管理员或 Bot 超级用户可以修改本群的财经日报设置。")
+    try:
+        removed = subscription_store.remove(*session)
+    except OSError as error:
+        logger.error("财经日报订阅取消失败: {}", error)
+        await cancel_cmd.finish("财经日报设置保存失败，请稍后再试。")
+    if removed:
+        await cancel_cmd.finish(f"已取消财经日报，{_session_label(session)}不再自动推送。")
+    await cancel_cmd.finish(f"{_session_label(session)}当前没有开启财经日报。")
+
+
+status_cmd = on_command("财经日报状态", priority=4, block=True)
+
+
+@status_cmd.handle()
+async def _(event: MessageEvent):
+    session = _session_for_event(event)
+    if session is None:
+        await status_cmd.finish("该指令只能在私聊或群聊中使用。")
+    subscription = subscription_store.get(*session)
+    if subscription is None:
+        await status_cmd.finish(f"{_session_label(session)}当前未开启财经日报。")
+    await status_cmd.finish(f"{_session_label(session)}的财经日报推送时间为每天 {subscription.time}。")
+
+
+async def send_due_reports():
+    now = datetime.datetime.now()
+    schedule_time = now.strftime("%H:%M")
+    due = subscription_store.due(schedule_time, now.date())
+    if not due:
+        return
+
+    bot = next((item for item in get_bots().values() if isinstance(item, Bot)), None)
+    if bot is None:
+        logger.warning("财经日报到点但未检测到 Bot 连接，跳过本次发送。")
         return
 
     try:
-        logger.info("定时任务触发，开始生成报表...")
+        logger.info("财经日报到点，开始生成报表（{}，{} 个会话）", schedule_time, len(due))
         report_msg = await run_sync(fetch_market_data_sync)()
-        if not report_msg: 
-            logger.warning("报表内容为空，跳过发送")
+        if not report_msg:
+            logger.warning("财经日报内容为空，跳过发送")
             return
-        
-        # 循环发送保护
-        for uid in plugin_config.finance_report_users:
-            try:
-                await bot.send_private_msg(user_id=int(uid), message=report_msg)
-                await asyncio.sleep(2)
-                logger.info(f"成功发送给用户: {uid}")
-            except Exception as e:
-                logger.error(f"发送给用户 {uid} 失败: {e}")
 
-        for gid in plugin_config.finance_report_groups:
+        sent_keys: list[str] = []
+        for subscription in due:
+            current = subscription_store.get(
+                subscription.session_type,
+                subscription.target_id,
+            )
+            if current is None or current.time != subscription.time:
+                continue
             try:
-                await bot.send_group_msg(group_id=int(gid), message=report_msg)
+                if subscription.session_type == "private":
+                    await bot.send_private_msg(
+                        user_id=int(subscription.target_id),
+                        message=report_msg,
+                    )
+                    target = f"用户 {subscription.target_id}"
+                else:
+                    await bot.send_group_msg(
+                        group_id=int(subscription.target_id),
+                        message=report_msg,
+                    )
+                    target = f"群 {subscription.target_id}"
                 await asyncio.sleep(2)
-                logger.info(f"成功发送给群: {gid}")
+                sent_keys.append(subscription.key)
+                logger.info("财经日报发送成功: {}", target)
             except Exception as e:
-                logger.error(f"发送给群 {gid} 失败: {e}")
-                
+                logger.error(
+                    "财经日报发送失败 ({}:{}): {}",
+                    subscription.session_type,
+                    subscription.target_id,
+                    e,
+                )
+        subscription_store.mark_sent(sent_keys, now.date())
     except Exception as e:
-        logger.error(f"定时任务逻辑发生错误: {e}")
+        logger.error("财经日报定时任务发生错误: {}", e)
 
 # 设置定时器
 try:
-    h, m = plugin_config.finance_report_time.split(":")
-    if scheduler.get_job("finance_daily_job"):
-        scheduler.remove_job("finance_daily_job")
-    scheduler.add_job(send_daily_report, "cron", hour=h, minute=m, id="finance_daily_job")
-    logger.info("✅ 财经日报插件已就绪")
+    scheduler.add_job(
+        send_due_reports,
+        "cron",
+        minute="*",
+        id="finance_daily_job",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=30,
+    )
+    logger.info("财经日报插件已就绪")
 except Exception as e:
     logger.error(f"定时任务设置失败: {e}")
